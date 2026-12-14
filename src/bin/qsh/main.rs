@@ -123,9 +123,8 @@ use quicsh::{
    },
    key::PublicKey,
    known_hosts::{
+      KnownHosts,
       Trust,
-      authorities,
-      check,
       entry,
    },
    pipe::{
@@ -232,28 +231,35 @@ fn home() -> Result<PathBuf> {
    ))
 }
 
-/// The known hosts files in one text, and the path of the one this program
-/// writes.
-fn known_hosts(login: &Login) -> Result<(String, PathBuf)> {
+/// The known hosts files, and the path of the one this program writes.
+fn known_hosts(login: &Login) -> Result<(KnownHosts, PathBuf)> {
    let own = home()?.join(".ssh/known_hosts_quicsh");
-   let mut known = String::new();
+   let mut known = KnownHosts {
+      own:    read_known(&own)?,
+      shared: String::new(),
+   };
 
-   for path in login.known.iter().chain([&own]) {
-      match fs::read_to_string(path) {
-         Ok(text) => {
-            known.push_str(&text);
-            known.push('\n');
-         },
-         Err(error) if error.kind() == io::ErrorKind::NotFound => {},
-         Err(error) => {
-            return Err(error)
-               .with_context(|| format!("reading {}", path.display()))
-               .erase();
-         },
-      }
+   for path in login.known.iter().filter(|&path| *path != own) {
+      known.shared.push_str(&read_known(path)?);
    }
 
    Ok((known, own))
+}
+
+/// One known hosts file, empty when it does not exist.
+fn read_known(path: &Path) -> Result<String> {
+   match fs::read_to_string(path) {
+      Ok(mut text) => {
+         text.push('\n');
+         Ok(text)
+      },
+      Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+      Err(error) => {
+         Err(error)
+            .with_context(|| format!("reading {}", path.display()))
+            .erase()
+      },
+   }
 }
 
 /// Stops unless the user's known hosts vouch for `key`, asking on first
@@ -263,7 +269,7 @@ fn trust_host(login: &Login, key: &PublicKey) -> Result<()> {
    let fingerprint = key.fingerprint();
    let named = login.alias.as_deref().unwrap_or(&login.host);
 
-   match check(&known, named, login.port, key) {
+   match known.check(named, login.port, key) {
       Trust::Known => return Ok(()),
       Trust::Changed => {
          bail!(
@@ -1352,10 +1358,10 @@ impl Client {
       let (known, _) = known_hosts(&self.login)?;
 
       let listed = matches!(
-         check(&known, named, self.login.port, &host_key),
+         known.check(named, self.login.port, &host_key),
          Trust::Known | Trust::Revoked
       );
-      let trusted = authorities(&known, named, self.login.port);
+      let trusted = known.authorities(named, self.login.port);
 
       if listed || trusted.is_empty() {
          return self.authenticate(connection, Some(host_key));
