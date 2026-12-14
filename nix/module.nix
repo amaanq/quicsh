@@ -49,10 +49,16 @@ in
 
     hostKey = lib.mkOption {
       type = lib.types.path;
-      default = "/etc/ssh/ssh_host_ed25519_key";
+      default =
+        let
+          ed25519 = lib.filter (key: key.type == "ed25519") config.services.openssh.hostKeys;
+        in
+        if ed25519 == [ ] then "/etc/ssh/ssh_host_ed25519_key" else (lib.head ed25519).path;
+      defaultText = lib.literalMD "the first ed25519 key in `services.openssh.hostKeys`";
       description = ''
         The host key in OpenSSH format, an ed25519, P-256 or P-384 key. An ed25519
-        key is generated when missing.
+        key is generated when missing. Clients trust a key that OpenSSH's
+        known hosts list for sshd, so sharing its key spares them a prompt.
       '';
     };
 
