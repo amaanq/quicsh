@@ -43,7 +43,6 @@ impl KnownHosts {
       let ported = name(&lowered, port);
       let verdicts = [
          lookup(&self.own, &ported, key),
-         lookup(&self.own, &lowered, key),
          lookup(&self.shared, &ported, key),
          lookup(&self.shared, &lowered, key),
       ];
