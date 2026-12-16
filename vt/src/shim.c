@@ -74,7 +74,7 @@ uint32_t qvt_cell(GhosttyTerminal terminal, uint16_t column, uint16_t row) {
       .tag = GHOSTTY_POINT_TAG_ACTIVE,
       .value = {.coordinate = {.x = column, .y = row}},
   };
-  GhosttyGridRef place = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+  GhosttyGridRef place = (GhosttyGridRef){0};
   GhosttyCell cell;
   uint32_t character = 0;
 
@@ -127,19 +127,41 @@ static bool span(GhosttyTerminal terminal, GhosttyPointTag part, GhosttySelectio
       .value = {.coordinate = {.x = columns - 1, .y = (uint32_t)(rows - 1)}},
   };
 
-  selection->start = GHOSTTY_INIT_SIZED(GhosttyGridRef);
-  selection->end = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+  selection->start = (GhosttyGridRef){0};
+  selection->end = (GhosttyGridRef){0};
 
   return ghostty_terminal_grid_ref(terminal, first, &selection->start) == GHOSTTY_SUCCESS &&
          ghostty_terminal_grid_ref(terminal, last, &selection->end) == GHOSTTY_SUCCESS;
 }
 
+static bool format(GhosttyTerminal terminal, const GhosttySelection* selection,
+                   GhosttyFormatterExtras extras, uint8_t** out, size_t* length) {
+  GhosttyFormatterFormat emit = GHOSTTY_FORMATTER_FORMAT_VT;
+  GhosttyFormatter formatter;
+
+  if (ghostty_formatter_terminal_new(NULL, &formatter, terminal) != GHOSTTY_SUCCESS) {
+    return false;
+  }
+
+  GhosttyResult result = ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_EMIT, &emit);
+  if (result == GHOSTTY_SUCCESS) {
+    result = ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_SELECTION, selection);
+  }
+  if (result == GHOSTTY_SUCCESS) {
+    result = ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_EXTRAS, &extras);
+  }
+  if (result == GHOSTTY_SUCCESS) {
+    result = ghostty_formatter_format_alloc(formatter, NULL, out, length);
+  }
+
+  ghostty_formatter_free(formatter);
+  return result == GHOSTTY_SUCCESS;
+}
+
 // Writes the escape sequences that draw the screen, or the plain styled
 // rows of the history above it, into a buffer for qvt_release.
 bool qvt_format(GhosttyTerminal terminal, bool history, uint8_t** out, size_t* length) {
-  GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
-  GhosttyFormatterTerminalOptions options = GHOSTTY_INIT_SIZED(GhosttyFormatterTerminalOptions);
-  GhosttyFormatter formatter;
+  GhosttySelection selection = (GhosttySelection){0};
 
   *out = NULL;
   *length = 0;
@@ -148,31 +170,16 @@ bool qvt_format(GhosttyTerminal terminal, bool history, uint8_t** out, size_t* l
     return history;
   }
 
-  options.emit = GHOSTTY_FORMATTER_FORMAT_VT;
-  options.selection = &selection;
-  options.extra.size = sizeof(options.extra);
-  options.extra.screen.size = sizeof(options.extra.screen);
-
+  GhosttyFormatterExtras extras = GHOSTTY_FORMATTER_EXTRAS_NONE;
   if (!history) {
-    options.extra.modes = true;
-    options.extra.scrolling_region = true;
-    options.extra.keyboard = true;
-    options.extra.screen.cursor = true;
-    options.extra.screen.style = true;
-    options.extra.screen.hyperlink = true;
-    options.extra.screen.protection = true;
-    options.extra.screen.kitty_keyboard = true;
-    options.extra.screen.charsets = true;
+    extras = GHOSTTY_FORMATTER_EXTRA_MODES | GHOSTTY_FORMATTER_EXTRA_SCROLLING_REGION |
+             GHOSTTY_FORMATTER_EXTRA_KEYBOARD | GHOSTTY_FORMATTER_EXTRA_CURSOR |
+             GHOSTTY_FORMATTER_EXTRA_STYLE | GHOSTTY_FORMATTER_EXTRA_HYPERLINK |
+             GHOSTTY_FORMATTER_EXTRA_PROTECTION | GHOSTTY_FORMATTER_EXTRA_KITTY_KEYBOARD |
+             GHOSTTY_FORMATTER_EXTRA_CHARSETS;
   }
 
-  if (ghostty_formatter_terminal_new(NULL, &formatter, terminal, options) != GHOSTTY_SUCCESS) {
-    return false;
-  }
-
-  GhosttyResult result = ghostty_formatter_format_alloc(formatter, NULL, out, length);
-
-  ghostty_formatter_free(formatter);
-  return result == GHOSTTY_SUCCESS;
+  return format(terminal, &selection, extras, out, length);
 }
 
 // Writes the escape sequences that draw the cells `first` to `last` of a
@@ -180,9 +187,7 @@ bool qvt_format(GhosttyTerminal terminal, bool history, uint8_t** out, size_t* l
 // writes in, into a buffer for qvt_release.
 bool qvt_cells(GhosttyTerminal terminal, uint16_t row, uint16_t first, uint16_t last, uint8_t** out,
                size_t* length) {
-  GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
-  GhosttyFormatterTerminalOptions options = GHOSTTY_INIT_SIZED(GhosttyFormatterTerminalOptions);
-  GhosttyFormatter formatter;
+  GhosttySelection selection = (GhosttySelection){0};
   GhosttyPoint start = {
       .tag = GHOSTTY_POINT_TAG_ACTIVE,
       .value = {.coordinate = {.x = first, .y = row}},
@@ -195,28 +200,15 @@ bool qvt_cells(GhosttyTerminal terminal, uint16_t row, uint16_t first, uint16_t 
   *out = NULL;
   *length = 0;
 
-  selection.start = GHOSTTY_INIT_SIZED(GhosttyGridRef);
-  selection.end = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+  selection.start = (GhosttyGridRef){0};
+  selection.end = (GhosttyGridRef){0};
 
   if (ghostty_terminal_grid_ref(terminal, start, &selection.start) != GHOSTTY_SUCCESS ||
       ghostty_terminal_grid_ref(terminal, end, &selection.end) != GHOSTTY_SUCCESS) {
     return false;
   }
 
-  options.emit = GHOSTTY_FORMATTER_FORMAT_VT;
-  options.selection = &selection;
-  options.extra.size = sizeof(options.extra);
-  options.extra.screen.size = sizeof(options.extra.screen);
-  options.extra.screen.style = true;
-
-  if (ghostty_formatter_terminal_new(NULL, &formatter, terminal, options) != GHOSTTY_SUCCESS) {
-    return false;
-  }
-
-  GhosttyResult result = ghostty_formatter_format_alloc(formatter, NULL, out, length);
-
-  ghostty_formatter_free(formatter);
-  return result == GHOSTTY_SUCCESS;
+  return format(terminal, &selection, GHOSTTY_FORMATTER_EXTRA_STYLE, out, length);
 }
 
 // Writes the unfinished escape sequence the terminal is in the middle of,
