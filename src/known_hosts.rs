@@ -1,14 +1,47 @@
 //! Host key lookup in OpenSSH `known_hosts` text.
 
+use std::{
+   env,
+   fs::{
+      self,
+      DirBuilder,
+      OpenOptions,
+   },
+   io::{
+      self,
+      Write as _,
+   },
+   iter,
+   os::unix::fs::{
+      DirBuilderExt as _,
+      OpenOptionsExt as _,
+   },
+   path::{
+      Path,
+      PathBuf,
+   },
+   time::{
+      SystemTime,
+      UNIX_EPOCH,
+   },
+};
+
 use ring::hmac::{
    HMAC_SHA1_FOR_LEGACY_USE_ONLY,
    Key,
    verify,
 };
 
-use crate::key::{
-   PublicKey,
-   decode,
+use crate::{
+   certificate::{
+      Certificate,
+      Kind,
+   },
+   error::Error,
+   key::{
+      PublicKey,
+      decode,
+   },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +65,107 @@ pub struct KnownHosts {
 }
 
 impl KnownHosts {
+   /// Reads `~/.ssh/known_hosts_quicsh` and every file in `shared_paths`.
+   ///
+   /// # Errors
+   ///
+   /// Fails when `HOME` is unset or an existing file cannot be read.
+   pub fn load(shared_paths: &[PathBuf]) -> Result<(Self, PathBuf), Error> {
+      let home = env::var_os("HOME")
+         .map(PathBuf::from)
+         .ok_or_else(|| Error::HostKey("HOME is not set".to_owned()))?;
+      let own = home.join(".ssh/known_hosts_quicsh");
+      let mut known = Self {
+         own:    read_file(&own)?,
+         shared: String::new(),
+      };
+
+      for path in shared_paths.iter().filter(|&path| *path != own) {
+         known.shared.push_str(&read_file(path)?);
+      }
+
+      Ok((known, own))
+   }
+
+   /// Appends a `[host]:port` entry for `key` to `own`, creating parent dirs.
+   ///
+   /// # Errors
+   ///
+   /// Fails when the directory or file cannot be created or written.
+   pub fn record(own: &Path, host: &str, port: u16, key: &PublicKey) -> Result<(), Error> {
+      if let Some(parent) = own.parent() {
+         DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|error| Error::HostKey(format!("creating {}: {error}", parent.display())))?;
+      }
+
+      let mut file = OpenOptions::new()
+         .append(true)
+         .create(true)
+         .mode(0o600)
+         .open(own)
+         .map_err(|error| Error::HostKey(format!("opening {}: {error}", own.display())))?;
+
+      file
+         .write_all(entry(host, port, key).as_bytes())
+         .map_err(|error| Error::HostKey(format!("writing {}: {error}", own.display())))
+   }
+
+   /// Verifies `key` for `host:port` without prompting, recording unknown keys
+   /// when `accept_new` is true.
+   ///
+   /// # Errors
+   ///
+   /// Fails when `key` changed, is revoked, or is unknown with `accept_new`
+   /// off.
+   pub fn verify_headless(
+      shared_paths: &[PathBuf],
+      host: &str,
+      port: u16,
+      key: &PublicKey,
+      accept_new: bool,
+   ) -> Result<(), Error> {
+      let (known, own) = Self::load(shared_paths)?;
+      let fingerprint = key.fingerprint();
+      match known.check(host, port, key) {
+         Trust::Known => Ok(()),
+         Trust::Changed => {
+            Err(Error::HostKey(format!(
+               "host key for [{host}]:{port} changed to {fingerprint}"
+            )))
+         },
+         Trust::Revoked => Err(Error::HostKey(format!("host key {fingerprint} is revoked"))),
+         Trust::Unknown if accept_new => Self::record(&own, host, port, key),
+         Trust::Unknown => {
+            Err(Error::HostKey(format!(
+               "unknown host key for [{host}]:{port} ({fingerprint})"
+            )))
+         },
+      }
+   }
+
+   /// Whether a raw host certificate `blob` vouches for `host_key` on `host`
+   /// under one of `trusted` certificate authorities right now.
+   #[must_use]
+   pub fn verify_cert(
+      host: &str,
+      host_key: &PublicKey,
+      trusted: &[PublicKey],
+      blob: &[u8],
+   ) -> bool {
+      let now = SystemTime::now()
+         .duration_since(UNIX_EPOCH)
+         .map_or(u64::MAX, |since| since.as_secs());
+
+      Certificate::from_blob(blob).is_ok_and(|cert| {
+         *cert.key() == *host_key
+            && trusted.contains(cert.authority())
+            && cert.admits(Kind::Host, iter::once(host), now)
+      })
+   }
+
    /// Decides whether `key` is trusted for `host` on `port`.
    ///
    /// OpenSSH entries describe sshd on TCP, and a server may give `qshd` on the
@@ -73,6 +207,23 @@ impl KnownHosts {
          .filter(|&(hosts, _)| matches(hosts, &lowered) || matches(hosts, &ported))
          .filter_map(|(_, listed)| listed.parse().ok())
          .collect()
+   }
+}
+
+/// Reads one known hosts file, returning empty text when it does not exist.
+fn read_file(path: &Path) -> Result<String, Error> {
+   match fs::read_to_string(path) {
+      Ok(mut text) => {
+         text.push('\n');
+         Ok(text)
+      },
+      Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+      Err(error) => {
+         Err(Error::HostKey(format!(
+            "reading {}: {error}",
+            path.display()
+         )))
+      },
    }
 }
 

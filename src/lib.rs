@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod auth;
 pub mod certificate;
+pub mod client;
 pub mod config;
 mod congestion;
 pub mod control;

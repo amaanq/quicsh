@@ -9,8 +9,13 @@
 //!   agent.
 
 use std::{
+   env,
    ffi::OsString,
-   fs,
+   fs::{
+      self,
+      DirBuilder,
+      File,
+   },
    io,
    iter,
    net::IpAddr,
@@ -19,7 +24,10 @@ use std::{
          OsStrExt as _,
          OsStringExt as _,
       },
-      fs::MetadataExt as _,
+      fs::{
+         DirBuilderExt as _,
+         MetadataExt as _,
+      },
    },
    path::{
       Path,
@@ -32,12 +40,19 @@ use std::{
 };
 
 use quinn_proto::Connection;
-use ring::digest::{
-   SHA512,
-   digest,
+use ring::{
+   digest::{
+      SHA512,
+      digest,
+   },
+   rand::{
+      SecureRandom as _,
+      SystemRandom,
+   },
 };
 
 use crate::{
+   agent::Agent,
    certificate::{
       Certificate,
       Kind,
@@ -47,6 +62,7 @@ use crate::{
       Presence,
       PublicKey,
       decode,
+      public_from_openssh,
    },
    wire::{
       Reader,
@@ -58,6 +74,264 @@ use crate::{
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-quicsh-auth";
 /// `SSHSIG` namespace that keeps these signatures out of other protocols.
 pub const NAMESPACE: &str = "quicsh-auth";
+
+/// A key pair on disk used to match agent keys or sign via `ssh-keygen`.
+#[derive(Clone)]
+pub struct Identity {
+   /// The public half.
+   pub public: PublicKey,
+   /// The private key file, for when no agent holds the key.
+   pub file:   PathBuf,
+}
+
+impl Identity {
+   /// Reads the public half beside a key file, or extracts it from the private
+   /// key file when no `.pub` file exists. `path` may name either half.
+   ///
+   /// # Errors
+   ///
+   /// Fails when the key file cannot be read or parsed.
+   pub fn load(path: &Path) -> Result<Self, Error> {
+      let (half, file) = if path.extension().is_some_and(|ext| ext == "pub") {
+         (path.to_owned(), path.with_extension(""))
+      } else {
+         let mut name = path.to_owned().into_os_string();
+         name.push(".pub");
+         (PathBuf::from(name), path.to_owned())
+      };
+
+      let public = match fs::read_to_string(&half) {
+         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let text = fs::read_to_string(&file)
+               .map_err(|err| Error::Auth(format!("reading key {}: {err}", file.display())))?;
+            public_from_openssh(&text)?
+         },
+         Ok(text) => text.parse()?,
+         Err(err) => {
+            return Err(Error::Auth(format!(
+               "reading public key {}: {err}",
+               half.display()
+            )));
+         },
+      };
+
+      Ok(Self { public, file })
+   }
+}
+
+/// Reads the companion `<path>-cert.pub` certificate if one exists and parses.
+#[must_use]
+pub fn beside(path: &Path) -> Option<Certificate> {
+   let mut name = path.to_owned().into_os_string();
+   name.push("-cert.pub");
+   fs::read_to_string(name).ok()?.parse().ok()
+}
+
+/// Existing default key files in `~/.ssh`, in OpenSSH preference order.
+#[must_use]
+pub fn default_identity_files() -> Vec<PathBuf> {
+   let ssh = env::var_os("HOME").map_or_default(|home| PathBuf::from(home).join(".ssh"));
+   [
+      "id_ed25519",
+      "id_ed25519_sk",
+      "id_ecdsa",
+      "id_ecdsa_sk",
+      "id_rsa",
+   ]
+   .into_iter()
+   .map(|name| ssh.join(name))
+   .filter(|file| file.exists())
+   .collect()
+}
+
+/// Signs `payload` with `ssh-keygen -Y sign`. When `batch` is true, passphrase
+/// and PIN prompts are suppressed so locked keys fail immediately.
+///
+/// # Errors
+///
+/// Fails when temp directory setup, `ssh-keygen`, or signature parsing fails.
+pub fn sign_with_file(
+   file: &Path,
+   payload: &[u8],
+   batch: bool,
+) -> Result<(PublicKey, Vec<u8>), Error> {
+   let mut random = [0_u8; 8];
+   SystemRandom::new()
+      .fill(&mut random)
+      .map_err(|_| Error::Auth("system random source failed".to_owned()))?;
+
+   let directory = env::temp_dir().join(format!("quicsh-{:016x}", u64::from_be_bytes(random)));
+   let input = directory.join("login");
+
+   DirBuilder::new()
+      .mode(0o700)
+      .create(&directory)
+      .map_err(|err| Error::Auth(format!("creating {}: {err}", directory.display())))?;
+
+   let signed = fs::write(&input, payload)
+      .map_err(|err| Error::Auth(format!("writing sign payload: {err}")))
+      .and_then(|()| {
+         let mut command = Command::new("ssh-keygen");
+         command
+            .args(["-Y", "sign", "-q", "-n", NAMESPACE, "-f"])
+            .arg(file)
+            .arg(&input);
+
+         if batch {
+            command
+               .env("SSH_ASKPASS_REQUIRE", "force")
+               .env("SSH_ASKPASS", "false")
+               .stdin(Stdio::null())
+               .stdout(Stdio::null())
+               .stderr(Stdio::null());
+         } else {
+            command.stdin(File::open("/dev/tty").map_or_else(|_| Stdio::null(), Stdio::from));
+         }
+
+         let status = command
+            .status()
+            .map_err(|err| Error::Auth(format!("starting ssh-keygen: {err}")))?;
+
+         if !status.success() {
+            return Err(Error::Auth(format!(
+               "ssh-keygen could not sign with {}",
+               file.display()
+            )));
+         }
+
+         fs::read_to_string(directory.join("login.sig"))
+            .map_err(|err| Error::Auth(format!("reading signature: {err}")))
+      });
+
+   let _ = fs::remove_dir_all(&directory);
+   armored(&signed?)
+}
+
+/// Inputs for public-key authentication via `ssh-agent` and identity files.
+pub struct KeySource<'source> {
+   /// Remote account name.
+   pub user:         &'source str,
+   /// Path to the `ssh-agent` socket, when enabled.
+   pub agent:        Option<&'source Path>,
+   /// Explicitly requested keys, or empty to try all agent/default keys.
+   pub keys:         &'source [Identity],
+   /// Pre-loaded user certificates matched by public key.
+   pub certificates: &'source [Certificate],
+   /// Suppresses interactive prompts and skips unreadable/locked keys.
+   pub batch:        bool,
+}
+
+/// Result of iterating through available agent and file keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOutcome {
+   /// The caller stopped iteration (the server accepted a key or closed).
+   Accepted,
+   /// Every offered key was rejected; `keyless` is true when none existed.
+   Exhausted {
+      /// True when neither the agent nor `~/.ssh` produced any usable key.
+      keyless: bool,
+   },
+}
+
+/// Signs and offers every matching agent key, then falls back to identity
+/// files. `offer` returns `true` when the server rejected the key and iteration
+/// should continue, or `false` to stop.
+///
+/// # Errors
+///
+/// Fails in interactive mode when the agent or `ssh-keygen` fails to sign.
+pub fn offer_keys<F>(
+   source: &KeySource<'_>,
+   secret: &[u8; 32],
+   mut offer: F,
+) -> Result<KeyOutcome, Error>
+where
+   F: FnMut(Request) -> bool,
+{
+   let mut tried = Vec::new();
+   let certified = |key: &PublicKey| {
+      source
+         .certificates
+         .iter()
+         .find(|certificate| certificate.key() == key)
+         .cloned()
+   };
+
+   if let Some(socket) = source.agent {
+      let connected = Agent::connect(socket).and_then(|mut agent| {
+         let mut identities = agent.identities()?;
+         identities.sort_by_key(|identity| identity.certificate.is_none());
+         Ok((agent, identities))
+      });
+
+      match connected {
+         Ok((mut agent, identities)) => {
+            let data = challenge(secret, source.user);
+            for identity in identities {
+               let wanted = source.keys.is_empty()
+                  || source.keys.iter().any(|named| named.public == identity.key);
+               if !wanted || tried.contains(&identity.key) {
+                  continue;
+               }
+               tried.push(identity.key.clone());
+
+               let signature = match agent.sign(&identity, &data) {
+                  Ok(sig) => sig,
+                  Err(_) if source.batch => continue,
+                  Err(err) => return Err(err),
+               };
+               let request = Request {
+                  user: source.user.to_owned(),
+                  signature,
+                  certificate: identity
+                     .certificate
+                     .or_else(|| certified(&identity.key))
+                     .map(Box::new),
+                  key: identity.key,
+               };
+               if !offer(request) {
+                  return Ok(KeyOutcome::Accepted);
+               }
+            }
+         },
+         Err(_) if source.batch => {},
+         Err(err) => return Err(err),
+      }
+   }
+
+   let files = if source.keys.is_empty() && tried.is_empty() {
+      default_identity_files()
+   } else {
+      source
+         .keys
+         .iter()
+         .filter(|named| !tried.contains(&named.public))
+         .map(|named| named.file.clone())
+         .collect()
+   };
+
+   let keyless = files.is_empty() && tried.is_empty();
+   let payload = message(secret, source.user);
+
+   for file in files {
+      let (key, signature) = match sign_with_file(&file, &payload, source.batch) {
+         Ok(pair) => pair,
+         Err(_) if source.batch => continue,
+         Err(err) => return Err(err),
+      };
+      let request = Request {
+         user: source.user.to_owned(),
+         certificate: certified(&key).or_else(|| beside(&file)).map(Box::new),
+         key,
+         signature,
+      };
+      if !offer(request) {
+         return Ok(KeyOutcome::Accepted);
+      }
+   }
+
+   Ok(KeyOutcome::Exhausted { keyless })
+}
 
 /// The secret both sides derive from this connection's TLS handshake.
 ///

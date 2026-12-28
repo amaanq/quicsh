@@ -8,9 +8,7 @@ use std::{
    env,
    fmt::Write as _,
    fs,
-   io,
    mem,
-   net::SocketAddr,
    path::{
       Path,
       PathBuf,
@@ -29,18 +27,18 @@ use misstep::{
 };
 use quicsh::{
    DEFAULT_PORT,
+   auth::{
+      Identity,
+      beside,
+   },
    certificate::Certificate,
    config::{
+      Family,
       Host,
       Target,
       expand,
    },
    control::Message,
-   key::{
-      PublicKey,
-      public_from_openssh,
-   },
-   known_hosts::glob,
    transport::{
       Congestion,
       IDLE_TIMEOUT,
@@ -178,86 +176,6 @@ pub enum Strict {
    Refuse,
 }
 
-/// Which of a host's addresses to try.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-   /// All of them.
-   Any,
-   /// The IPv4 ones.
-   Inet,
-   /// The IPv6 ones.
-   Inet6,
-}
-
-impl Family {
-   /// The command line flag that asks for this family.
-   pub const fn flag(self) -> Option<&'static str> {
-      match self {
-         Self::Any => None,
-         Self::Inet => Some("-4"),
-         Self::Inet6 => Some("-6"),
-      }
-   }
-
-   /// Whether `address` is one to try.
-   pub const fn admits(self, address: &SocketAddr) -> bool {
-      match self {
-         Self::Any => true,
-         Self::Inet => address.is_ipv4(),
-         Self::Inet6 => address.is_ipv6(),
-      }
-   }
-}
-
-/// A key to log in with.
-#[derive(Clone)]
-pub struct Identity {
-   /// The public half.
-   pub public: PublicKey,
-   /// The private key file, for when no agent holds the key.
-   pub file:   PathBuf,
-}
-
-/// The certificate in the file that `ssh-keygen -s` writes beside the key
-/// file at `path`, when there is one this program can read.
-pub fn beside(path: &Path) -> Option<Certificate> {
-   let mut name = path.to_owned().into_os_string();
-   name.push("-cert.pub");
-
-   fs::read_to_string(name).ok()?.parse().ok()
-}
-
-impl Identity {
-   /// Reads the public half that sits beside a key file, or the copy inside
-   /// the private key file when there is none, as `ssh` does. `path` may
-   /// name either half.
-   fn load(path: &Path) -> Result<Self> {
-      let (half, file) = if path.extension().is_some_and(|extension| extension == "pub") {
-         (path.to_owned(), path.with_extension(""))
-      } else {
-         let mut name = path.to_owned().into_os_string();
-         name.push(".pub");
-         (PathBuf::from(name), path.to_owned())
-      };
-
-      let public = match fs::read_to_string(&half) {
-         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let text = fs::read_to_string(&file)
-               .with_context(|| format!("reading key {}", file.display()))?;
-
-            public_from_openssh(&text)?
-         },
-         read => {
-            read
-               .with_context(|| format!("reading public key {}", half.display()))?
-               .parse()?
-         },
-      };
-
-      Ok(Self { public, file })
-   }
-}
-
 /// SSH over QUIC client.
 #[derive(pound::Parse)]
 #[pound(name = "qsh", version = env!("CARGO_PKG_VERSION"))]
@@ -392,41 +310,6 @@ pub struct Options {
    pub command: Vec<String>,
 }
 
-/// The agent socket that `IdentityAgent` names, which is the one in
-/// `SSH_AUTH_SOCK` when the keyword is absent.
-fn socket(named: Option<&str>) -> Option<PathBuf> {
-   match named {
-      Some(text) if text.eq_ignore_ascii_case("none") => None,
-      Some("SSH_AUTH_SOCK") | None => env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
-      Some(text) => {
-         text.strip_prefix('$').map_or_else(
-            || Some(expand(text)),
-            |variable| env::var_os(variable).map(PathBuf::from),
-         )
-      },
-   }
-}
-
-/// The known hosts files that `UserKnownHostsFile` and
-/// `GlobalKnownHostsFile` name, or the ones OpenSSH reads without them.
-fn known(host: &Host) -> Vec<PathBuf> {
-   [
-      host
-         .known_user
-         .as_deref()
-         .unwrap_or("~/.ssh/known_hosts ~/.ssh/known_hosts2"),
-      host
-         .known_global
-         .as_deref()
-         .unwrap_or("/etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2"),
-   ]
-   .into_iter()
-   .flat_map(str::split_whitespace)
-   .filter(|file| !file.eq_ignore_ascii_case("none"))
-   .map(expand)
-   .collect()
-}
-
 /// The escape character that `EscapeChar` or `-e` names, which is `~` when
 /// neither does.
 fn escape(named: Option<&str>) -> Result<Option<u8>> {
@@ -437,31 +320,6 @@ fn escape(named: Option<&str>) -> Result<Option<u8>> {
       Some(&[symbol]) if symbol.is_ascii() => Some(symbol),
       Some(_) => bail!("the escape character is one character, ^X or none"),
    })
-}
-
-/// The variables that `SendEnv` takes from this process and the ones that
-/// `SetEnv` spells out, which win.
-fn environment(host: &Host) -> Result<Vec<(String, String)>> {
-   let mut found = env::vars_os()
-      .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-      .filter(|pair| {
-         host
-            .send_env
-            .iter()
-            .any(|pattern| glob(pattern.as_bytes(), pair.0.as_bytes()))
-      })
-      .collect::<Vec<(String, String)>>();
-
-   for word in &host.set_env {
-      let Some((name, value)) = word.split_once('=') else {
-         bail!("SetEnv takes NAME=VALUE, got {word}");
-      };
-
-      found.retain(|sent| sent.0 != name);
-      found.push((name.to_owned(), value.to_owned()));
-   }
-
-   Ok(found)
 }
 
 /// How long `ControlPersist` keeps a connection without a session, forever
@@ -620,23 +478,13 @@ impl Options {
       Ok(Some(line))
    }
 
-   /// The addresses to try, where `-4` and `-6` win over `configured`.
-   fn family(&self, configured: Option<&str>) -> Result<Family> {
-      let family = match (self.inet, self.inet6, configured) {
-         (true, ..) => Family::Inet,
-         (false, true, _) => Family::Inet6,
-         (false, false, None) => Family::Any,
-         (false, false, Some(text)) => {
-            match text.to_ascii_lowercase().as_str() {
-               "any" => Family::Any,
-               "inet" => Family::Inet,
-               "inet6" => Family::Inet6,
-               _ => bail!("AddressFamily takes any, inet or inet6, not {text}"),
-            }
-         },
-      };
-
-      Ok(family)
+   /// The addresses to try, where `-4` and `-6` win over `host`.
+   fn family(&self, host: &Host) -> Result<Family> {
+      Ok(match (self.inet, self.inet6) {
+         (true, _) => Family::Inet,
+         (false, true) => Family::Inet6,
+         (false, false) => host.address_family()?,
+      })
    }
 
    /// What the run asks the server about the account's sessions, in place
@@ -818,11 +666,11 @@ impl Options {
       let control = self.control(&host, &user, &name, port)?;
 
       Ok(Login {
-         family: self.family(host.family.as_deref())?,
+         family: self.family(&host)?,
          control,
-         known: known(&host),
+         known: host.known_files(),
          certificates,
-         environment: environment(&host)?,
+         environment: host.environment()?,
          escape: escape(self.escape.as_deref().or(host.escape.as_deref()))?,
          predict: self.predict,
          timeout: seconds(host.connect_timeout.as_deref(), "ConnectTimeout")?,
@@ -838,9 +686,9 @@ impl Options {
          jump: self
             .jump
             .clone()
-            .or(host.jump)
+            .or_else(|| host.jump.take())
             .filter(|jump| !jump.eq_ignore_ascii_case("none")),
-         agent: socket(host.agent.as_deref()),
+         agent: host.agent_socket(),
          strict,
          exacting: agreed(host.exacting.as_deref()),
          batch: agreed(host.batch.as_deref()),

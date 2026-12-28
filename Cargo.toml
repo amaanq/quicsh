@@ -8,20 +8,31 @@ license     = "EUPL-1.2"
 keywords    = [ "port-forwarding", "quic", "remote-shell", "ssh", "tunnel" ]
 categories  = [ "command-line-utilities", "network-programming" ]
 
-[workspace]
-members = [ "pam", "vt" ]
+[features]
+default = [ "bins" ]
+bins    = [ "dep:knell", "dep:misstep", "dep:pound", "dep:quicsh-pam", "dep:quicsh-vt" ]
+
+[[bin]]
+name              = "qsh"
+path              = "src/bin/qsh/main.rs"
+required-features = [ "bins" ]
+
+[[bin]]
+name              = "qshd"
+path              = "src/bin/qshd/main.rs"
+required-features = [ "bins" ]
 
 [dependencies]
 bytes       = "1.12.1"
 flub        = "0.1.0"
-knell       = "1.0.1"
-misstep     = { version = "0.4.1", features = [ "pretty" ] }
+knell       = { version = "1.0.1", optional = true }
+misstep     = { version = "0.4.1", features = [ "pretty" ], optional = true }
 ml-kem      = { version = "0.3.4", features = [ "getrandom", "zeroize" ] }
 p521        = { version = "0.14.0", default-features = false, features = [ "ecdsa" ] }
-pound       = "0.6.1"
-quicsh-pam  = { version = "0.1.0", path = "pam" }
+pound       = { version = "0.6.1", optional = true }
+quicsh-pam  = { path = "pam", version = "0.1.0", optional = true }
+quicsh-vt   = { path = "vt", version = "0.1.0", optional = true }
 quinn-proto = { version = "0.11.19", default-features = false, features = [ "rustls-ring" ] }
-quicsh-vt   = { version = "0.1.0", path = "vt" }
 quinn-udp   = { version = "0.6.3", default-features = false }
 ring        = "0.17.14"
 rustix      = {
@@ -88,11 +99,14 @@ wildcard_enum_match_arm         = "allow"
 [lints.rust]
 unsafe_code = "forbid"
 
-# quinn-proto 0.11.19 with the assembler from upstream pull request 2976,
-# which stops a lossy path from closing the connection (upstream issue 2955).
-[patch.crates-io]
-quinn-proto = { path = "vendor/quinn-proto" }
+[workspace]
+members = [ "pam", "vt" ]
 
 [profile.release]
 strip = true
 lto   = "thin"
+
+# quinn-proto 0.11.19 with the assembler from upstream pull request 2976,
+# which stops a lossy path from closing the connection (upstream issue 2955).
+[patch.crates-io]
+quinn-proto = { path = "vendor/quinn-proto" }

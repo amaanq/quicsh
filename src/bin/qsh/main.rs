@@ -16,7 +16,6 @@ use std::{
    env,
    fs::{
       self,
-      DirBuilder,
       File,
       OpenOptions,
    },
@@ -27,30 +26,19 @@ use std::{
       Read as _,
       Write as _,
    },
-   iter,
    mem,
    net::{
       Ipv4Addr,
       SocketAddr,
-      ToSocketAddrs as _,
    },
    os::{
       fd::{
          AsFd,
          OwnedFd,
       },
-      unix::{
-         fs::{
-            DirBuilderExt as _,
-            OpenOptionsExt as _,
-         },
-         net::UnixStream,
-      },
+      unix::net::UnixStream,
    },
-   path::{
-      Path,
-      PathBuf,
-   },
+   path::Path,
    process::{
       self,
       Child,
@@ -70,8 +58,6 @@ use std::{
    time::{
       Duration,
       Instant,
-      SystemTime,
-      UNIX_EPOCH,
    },
 };
 
@@ -91,19 +77,14 @@ use misstep::{
 };
 use pound::Parse as _;
 use quicsh::{
-   agent::Agent,
    auth::{
-      NAMESPACE,
+      KeyOutcome,
+      KeySource,
       Request,
-      armored,
-      challenge,
       exporter,
-      message,
+      offer_keys,
    },
-   certificate::{
-      Certificate,
-      Kind,
-   },
+   config::Family,
    control::{
       Asks,
       DETACH_LIMIT,
@@ -125,7 +106,6 @@ use quicsh::{
    known_hosts::{
       KnownHosts,
       Trust,
-      entry,
    },
    pipe::{
       Waker,
@@ -204,11 +184,9 @@ use crate::{
    mux::Arrival,
    options::{
       Control,
-      Family,
       Login,
       Options,
       Strict,
-      beside,
    },
 };
 
@@ -224,48 +202,10 @@ const SERVER_NAME: &str = "quicsh";
 /// to ask for a session.
 const FIRST_SESSION: Duration = Duration::from_secs(30);
 
-/// The user's home directory.
-fn home() -> Result<PathBuf> {
-   Ok(PathBuf::from(
-      env::var_os("HOME").context("HOME is not set")?,
-   ))
-}
-
-/// The known hosts files, and the path of the one this program writes.
-fn known_hosts(login: &Login) -> Result<(KnownHosts, PathBuf)> {
-   let own = home()?.join(".ssh/known_hosts_quicsh");
-   let mut known = KnownHosts {
-      own:    read_known(&own)?,
-      shared: String::new(),
-   };
-
-   for path in login.known.iter().filter(|&path| *path != own) {
-      known.shared.push_str(&read_known(path)?);
-   }
-
-   Ok((known, own))
-}
-
-/// One known hosts file, empty when it does not exist.
-fn read_known(path: &Path) -> Result<String> {
-   match fs::read_to_string(path) {
-      Ok(mut text) => {
-         text.push('\n');
-         Ok(text)
-      },
-      Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-      Err(error) => {
-         Err(error)
-            .with_context(|| format!("reading {}", path.display()))
-            .erase()
-      },
-   }
-}
-
 /// Stops unless the user's known hosts vouch for `key`, asking on first
 /// contact.
 fn trust_host(login: &Login, key: &PublicKey) -> Result<()> {
-   let (known, own) = known_hosts(login)?;
+   let (known, own) = KnownHosts::load(&login.known)?;
    let fingerprint = key.fingerprint();
    let named = login.alias.as_deref().unwrap_or(&login.host);
 
@@ -319,22 +259,7 @@ fn trust_host(login: &Login, key: &PublicKey) -> Result<()> {
       },
    }
 
-   let ssh = own.parent().unwrap_or(&own);
-
-   DirBuilder::new()
-      .recursive(true)
-      .mode(0o700)
-      .create(ssh)
-      .with_context(|| format!("creating {}", ssh.display()))?;
-
-   let mut file = OpenOptions::new()
-      .append(true)
-      .create(true)
-      .mode(0o600)
-      .open(&own)
-      .with_context(|| format!("opening {}", own.display()))?;
-
-   file.write_all(entry(named, login.port, key).as_bytes())?;
+   KnownHosts::record(&own, named, login.port, key)?;
    Ok(())
 }
 
@@ -556,100 +481,21 @@ fn authenticate(
       bail!("the server no longer takes this login's ticket, log in again with the password");
    }
 
-   let mut tried = Vec::new();
+   let outcome = offer_keys(
+      &KeySource {
+         user:         &login.user,
+         agent:        login.agent.as_deref(),
+         keys:         &login.keys,
+         certificates: &login.certificates,
+         batch:        login.batch,
+      },
+      secret,
+      |request| offer(Offer::Key(request)),
+   )?;
 
-   let certified = |key: &PublicKey| {
-      login
-         .certificates
-         .iter()
-         .find(|certificate| certificate.key() == key)
-         .cloned()
+   let KeyOutcome::Exhausted { keyless } = outcome else {
+      return Ok(());
    };
-
-   if let Some(ref socket) = login.agent {
-      let mut agent = Agent::connect(socket)?;
-      let data = challenge(secret, &login.user);
-
-      // An agent lists a key with a certificate twice, and the entry with
-      // the certificate logs in wherever the bare one does.
-      let mut identities = agent.identities()?;
-      identities.sort_by_key(|identity| identity.certificate.is_none());
-
-      for identity in identities {
-         let wanted =
-            login.keys.is_empty() || login.keys.iter().any(|named| named.public == identity.key);
-
-         if !wanted || tried.contains(&identity.key) {
-            continue;
-         }
-
-         tried.push(identity.key.clone());
-
-         let request = Request {
-            user:        login.user.clone(),
-            signature:   agent
-               .sign(&identity, &data)
-               .with_context(|| format!("signing with {}", identity.comment))?,
-            certificate: identity
-               .certificate
-               .or_else(|| certified(&identity.key))
-               .map(Box::new),
-            key:         identity.key,
-         };
-
-         if !offer(Offer::Key(request)) {
-            return Ok(());
-         }
-      }
-   }
-
-   let files = if login.keys.is_empty() && tried.is_empty() {
-      let ssh = home()?.join(".ssh");
-
-      [
-         "id_ed25519",
-         "id_ed25519_sk",
-         "id_ecdsa",
-         "id_ecdsa_sk",
-         "id_rsa",
-      ]
-      .map(|name| ssh.join(name))
-      .into_iter()
-      .filter(|file| file.exists())
-      .collect()
-   } else {
-      login
-         .keys
-         .iter()
-         .filter(|named| !tried.contains(&named.public))
-         .map(|named| named.file.clone())
-         .collect::<Vec<PathBuf>>()
-   };
-
-   let keyless = files.is_empty() && tried.is_empty();
-
-   for file in files {
-      let signed = sign_with_file(&file, &message(secret, &login.user), login.batch);
-
-      // A key that would have to ask is passed over when nothing may be
-      // asked.
-      let (key, signature) = match signed {
-         Ok(pair) => pair,
-         Err(_) if login.batch => continue,
-         Err(error) => return Err(error),
-      };
-
-      let request = Request {
-         user: login.user.clone(),
-         certificate: certified(&key).or_else(|| beside(&file)).map(Box::new),
-         key,
-         signature,
-      };
-
-      if !offer(Offer::Key(request)) {
-         return Ok(());
-      }
-   }
 
    if login.passwords && !login.batch && converse(login, attempts, next, waker)? {
       return Ok(());
@@ -661,59 +507,6 @@ fn authenticate(
 
    let _ = attempts.send(Ok(None));
    Ok(())
-}
-
-/// Signs a login with `ssh-keygen`, which reads the key file and asks for its
-/// passphrase, PIN or touch on the terminal. With `batch` it asks a program
-/// that never answers, and so fails where it would have asked.
-fn sign_with_file(file: &Path, message: &[u8], batch: bool) -> Result<(PublicKey, Vec<u8>)> {
-   let mut random = [0; 8];
-   SystemRandom::new()
-      .fill(&mut random)
-      .map_err(|_| report!("system random source failed"))?;
-
-   let directory = env::temp_dir().join(format!("quicsh-{:016x}", u64::from_be_bytes(random)));
-   let input = directory.join("login");
-
-   DirBuilder::new()
-      .mode(0o700)
-      .create(&directory)
-      .with_context(|| format!("creating {}", directory.display()))?;
-
-   // ssh-keygen asks for a FIDO PIN on the terminal only when its standard
-   // input is one. So the message goes in a file, the signature comes back
-   // in a second file beside it, and standard input is the terminal even
-   // when this process reads a pipe.
-   let signed = fs::write(&input, message)
-      .map_err(Report::from)
-      .and_then(|()| {
-         let mut command = Command::new("ssh-keygen");
-         command
-            .args(["-Y", "sign", "-q", "-n", NAMESPACE, "-f"])
-            .arg(file)
-            .arg(&input);
-
-         if batch {
-            command
-               .env("SSH_ASKPASS_REQUIRE", "force")
-               .env("SSH_ASKPASS", "false")
-               .stdin(Stdio::null())
-               .stderr(Stdio::null());
-         } else {
-            command.stdin(File::open("/dev/tty").map_or_else(|_| Stdio::null(), Stdio::from));
-         }
-
-         let status = command.status().context("starting ssh-keygen")?;
-
-         if !status.success() {
-            bail!("ssh-keygen could not sign with {}", file.display());
-         }
-
-         Ok(fs::read_to_string(directory.join("login.sig"))?)
-      });
-
-   let _ = fs::remove_dir_all(&directory);
-   Ok(armored(&signed?)?)
 }
 
 /// How long a process waits at its end for the one that relays for it.
@@ -1355,7 +1148,7 @@ impl Client {
    fn connected(&mut self, connection: &mut Connection) -> Result<()> {
       let host_key = tls::peer_key(connection)?;
       let named = self.login.alias.as_deref().unwrap_or(&self.login.host);
-      let (known, _) = known_hosts(&self.login)?;
+      let (known, _) = KnownHosts::load(&self.login.known)?;
 
       let listed = matches!(
          known.check(named, self.login.port, &host_key),
@@ -1387,15 +1180,7 @@ impl Client {
       };
 
       let named = self.login.alias.as_deref().unwrap_or(&self.login.host);
-      let now = SystemTime::now()
-         .duration_since(UNIX_EPOCH)
-         .map_or(u64::MAX, |since| since.as_secs());
-
-      let vouches = Certificate::from_blob(blob).is_ok_and(|certificate| {
-         *certificate.key() == host_key
-            && trusted.contains(certificate.authority())
-            && certificate.admits(Kind::Host, iter::once(named), now)
-      });
+      let vouches = KnownHosts::verify_cert(named, &host_key, &trusted, blob);
 
       self.authenticate(connection, (!vouches).then_some(host_key))
    }
@@ -2208,19 +1993,7 @@ fn first(options: &Options, login: &Login, relaying: bool) -> Result<BTreeMap<u3
 
 /// Every address of the host a login names.
 fn resolve(login: &Login) -> Result<Vec<SocketAddr>> {
-   let found = (login.host.as_str(), login.port)
-      .to_socket_addrs()
-      .with_context(|| format!("resolving {}", login.host))?
-      .filter(|address| login.family.admits(address))
-      .collect::<Vec<SocketAddr>>();
-
-   ensure!(
-      !found.is_empty(),
-      "{} has no address of the family asked for",
-      login.host
-   );
-
-   Ok(found)
+   Ok(login.family.resolve(&login.host, login.port)?)
 }
 
 fn main() -> Result<()> {

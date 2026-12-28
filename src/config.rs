@@ -21,6 +21,10 @@ use std::{
    env,
    fs,
    mem,
+   net::{
+      SocketAddr,
+      ToSocketAddrs as _,
+   },
    path::{
       Path,
       PathBuf,
@@ -31,7 +35,10 @@ use std::{
    },
 };
 
-use crate::known_hosts::glob;
+use crate::{
+   error::Error,
+   known_hosts::glob,
+};
 
 /// How deep `Include` may nest, which is OpenSSH's limit.
 const MAX_DEPTH: usize = 16;
@@ -368,6 +375,96 @@ impl Host {
          }
       }
    }
+
+   /// The agent socket that `IdentityAgent` names, or `SSH_AUTH_SOCK` when
+   /// unset.
+   #[must_use]
+   pub fn agent_socket(&self) -> Option<PathBuf> {
+      match self.agent.as_deref() {
+         Some(text) if text.eq_ignore_ascii_case("none") => None,
+         Some("SSH_AUTH_SOCK") | None => env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
+         Some(text) => {
+            text.strip_prefix('$').map_or_else(
+               || Some(expand(text)),
+               |variable| env::var_os(variable).map(PathBuf::from),
+            )
+         },
+      }
+   }
+
+   /// The known hosts files from `UserKnownHostsFile` and
+   /// `GlobalKnownHostsFile`.
+   #[must_use]
+   pub fn known_files(&self) -> Vec<PathBuf> {
+      [
+         self
+            .known_user
+            .as_deref()
+            .unwrap_or("~/.ssh/known_hosts ~/.ssh/known_hosts2"),
+         self
+            .known_global
+            .as_deref()
+            .unwrap_or("/etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2"),
+      ]
+      .into_iter()
+      .flat_map(str::split_whitespace)
+      .filter(|file| !file.eq_ignore_ascii_case("none"))
+      .map(expand)
+      .collect()
+   }
+
+   /// Variables selected by `SendEnv` and overridden by `SetEnv`.
+   ///
+   /// # Errors
+   ///
+   /// Fails when a `SetEnv` word is not `NAME=VALUE`.
+   pub fn environment(&self) -> Result<Vec<(String, String)>, Error> {
+      let mut found = env::vars_os()
+         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+         .filter(|pair| {
+            self
+               .send_env
+               .iter()
+               .any(|pattern| glob(pattern.as_bytes(), pair.0.as_bytes()))
+         })
+         .collect::<Vec<(String, String)>>();
+
+      for word in &self.set_env {
+         let Some((name, value)) = word.split_once('=') else {
+            return Err(Error::ConfigOption(format!(
+               "SetEnv takes NAME=VALUE, got {word}"
+            )));
+         };
+
+         found.retain(|sent| sent.0 != name);
+         found.push((name.to_owned(), value.to_owned()));
+      }
+
+      Ok(found)
+   }
+
+   /// Parsed `AddressFamily`, defaulting to [`Family::Any`].
+   ///
+   /// # Errors
+   ///
+   /// Fails when `AddressFamily` is not `any`, `inet`, or `inet6`.
+   pub fn address_family(&self) -> Result<Family, Error> {
+      match self
+         .family
+         .as_deref()
+         .map(str::to_ascii_lowercase)
+         .as_deref()
+      {
+         None | Some("any") => Ok(Family::Any),
+         Some("inet") => Ok(Family::Inet),
+         Some("inet6") => Ok(Family::Inet6),
+         Some(text) => {
+            Err(Error::ConfigOption(format!(
+               "AddressFamily takes any, inet or inet6, not {text}"
+            )))
+         },
+      }
+   }
 }
 
 /// The files an `Include` path names, where the last component may hold `*`
@@ -393,6 +490,62 @@ fn matching(path: &Path) -> Vec<PathBuf> {
 
    found.sort();
    found
+}
+
+/// Which of a host's addresses to try.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Family {
+   /// All of them.
+   #[default]
+   Any,
+   /// The IPv4 ones.
+   Inet,
+   /// The IPv6 ones.
+   Inet6,
+}
+
+impl Family {
+   /// The command line flag that asks for this family.
+   #[must_use]
+   pub const fn flag(self) -> Option<&'static str> {
+      match self {
+         Self::Any => None,
+         Self::Inet => Some("-4"),
+         Self::Inet6 => Some("-6"),
+      }
+   }
+
+   /// Whether `address` is one to try.
+   #[must_use]
+   pub const fn admits(self, address: &SocketAddr) -> bool {
+      match self {
+         Self::Any => true,
+         Self::Inet => address.is_ipv4(),
+         Self::Inet6 => address.is_ipv6(),
+      }
+   }
+
+   /// Resolves `host:port` to unique socket addresses matching this family.
+   ///
+   /// # Errors
+   ///
+   /// Fails when DNS lookup fails or yields no address for this family.
+   pub fn resolve(self, host: &str, port: u16) -> Result<Vec<SocketAddr>, Error> {
+      let mut deduped = Vec::new();
+      for address in (host, port)
+         .to_socket_addrs()
+         .map_err(|_| Error::Resolve(host.to_owned()))?
+         .filter(|address| self.admits(address))
+      {
+         if !deduped.contains(&address) {
+            deduped.push(address);
+         }
+      }
+      if deduped.is_empty() {
+         return Err(Error::Resolve(host.to_owned()));
+      }
+      Ok(deduped)
+   }
 }
 
 #[cfg(test)]

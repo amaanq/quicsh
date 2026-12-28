@@ -64,4 +64,18 @@ pub enum Error {
    Passwd(#[source] io::Error),
    #[error("reading authorized keys failed")]
    AuthorizedKeys(#[source] io::Error),
+   #[error("could not resolve host {0}")]
+   Resolve(String),
+   #[error("connection timed out")]
+   Timeout,
+   #[error("host key check failed: {0}")]
+   HostKey(String),
+   #[error("authentication failed: {0}")]
+   Auth(String),
+   #[error("connection closed: {0}")]
+   Closed(String),
+   #[error("session failed: {0}")]
+   Session(String),
+   #[error("invalid configuration: {0}")]
+   ConfigOption(String),
 }
