@@ -43,4 +43,4 @@ jobs:
       stage: publish
       version: ${{ needs.prepare.outputs.version }}
       install-nix: false
-      publish-command: cargo publish --locked
+      publish-command: cargo publish --locked --no-default-features
